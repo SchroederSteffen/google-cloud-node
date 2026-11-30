@@ -106,7 +106,6 @@ import {PeriodicExportingMetricReader} from '@opentelemetry/sdk-metrics';
 import {MetricInterceptor} from './metrics/interceptor';
 import {
   CloudMonitoringMetricsExporter,
-  normalizeUniverseDomain,
   ResolvedExporterConfig,
   resolveExporterConfig,
 } from './metrics/spanner-metrics-exporter';
@@ -117,90 +116,6 @@ import {RequestStreamCoordinator} from './request-stream-coordinator';
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const gcpApiConfig = require('./spanner_grpc_config.json');
-
-const METRICS_DEFAULT_SCOPES = [
-  'https://www.googleapis.com/auth/cloud-platform',
-  'https://www.googleapis.com/auth/monitoring.write',
-];
-
-/**
- * Returns whether an auth scopes option contains at least one non-empty scope.
- *
- * @param scopes Candidate scopes value from options, GoogleAuth, or AuthClient.
- * @returns True when explicit scopes are configured.
- */
-function hasExplicitScopes(scopes: unknown): boolean {
-  if (typeof scopes === 'string') {
-    return scopes.trim().length > 0;
-  }
-  if (Array.isArray(scopes)) {
-    return scopes.some(s => typeof s === 'string' && s.trim().length > 0);
-  }
-  return false;
-}
-
-/**
- * Checks whether an auth client supports `JWT.createScoped(scopes)` cloning.
- *
- * @param client Candidate auth client.
- * @returns True when `client` is a JWT-like client supporting `createScoped`.
- */
-function isJwtLike(client: unknown): client is {
-  scopes?: string | string[];
-  createScoped: (scopes?: string | string[]) => unknown;
-} {
-  return Boolean(
-    client &&
-    typeof client === 'object' &&
-    typeof (client as {createScoped?: unknown}).createScoped === 'function',
-  );
-}
-
-/**
- * Checks whether a Spanner endpoint string matches the default endpoint for
- * `universeDomain` (`spanner.<universeDomain>` with or without `:443`).
- *
- * @param endpoint Raw `apiEndpoint` or `servicePath` value.
- * @param defaultEndpoint Lowercased `spanner.<universeDomain>` string.
- * @returns True when the endpoint matches the default Spanner host/port.
- */
-function isDefaultSpannerEndpoint(
-  endpoint: string,
-  defaultEndpoint: string,
-): boolean {
-  const normalized = endpoint.trim().toLowerCase();
-  return (
-    normalized === defaultEndpoint || normalized === `${defaultEndpoint}:443`
-  );
-}
-
-/**
- * Determines whether Spanner options configure a non-default endpoint or port.
- *
- * @param options Resolved Spanner client options.
- * @param universeDomain Normalized universe domain for this Spanner client.
- * @returns True when `apiEndpoint`, `servicePath`, or `port` overrides the default.
- */
-function isCustomSpannerEndpoint(
-  options: SpannerOptions,
-  universeDomain: string,
-): boolean {
-  const defaultEndpoint = `spanner.${universeDomain.toLowerCase()}`;
-  const hasCustomApiEndpoint =
-    typeof options.apiEndpoint === 'string' &&
-    options.apiEndpoint.trim() !== '' &&
-    !isDefaultSpannerEndpoint(options.apiEndpoint, defaultEndpoint);
-  const hasCustomServicePath =
-    typeof options.servicePath === 'string' &&
-    options.servicePath.trim() !== '' &&
-    !isDefaultSpannerEndpoint(options.servicePath, defaultEndpoint);
-  const hasCustomPort =
-    options.port !== undefined &&
-    options.port !== null &&
-    String(options.port).trim() !== '' &&
-    Number(options.port) !== 443;
-  return hasCustomApiEndpoint || hasCustomServicePath || hasCustomPort;
-}
 
 export type IOperation = instanceAdmin.longrunning.IOperation;
 
@@ -336,6 +251,27 @@ export type TranslateEnumKeys<
   [P in keyof T]: P extends U ? EnumKey<E> | null | undefined : T[P];
 };
 
+const METRICS_SCOPES = ['https://www.googleapis.com/auth/monitoring.write'];
+
+interface JwtLikeClient {
+  scopes?: string | string[];
+  createScoped(scopes?: string | string[]): unknown;
+}
+
+/**
+ * Structural check for a `google-auth-library` `JWT` client supporting
+ * `createScoped()`, avoiding `instanceof` fragility across duplicate installs.
+ *
+ * @param client Candidate auth client.
+ */
+function isJwtLike(client: unknown): client is JwtLikeClient {
+  return (
+    typeof client === 'object' &&
+    client !== null &&
+    typeof (client as JwtLikeClient).createScoped === 'function'
+  );
+}
+
 /**
  * Retrieves the universe domain.
  *
@@ -354,24 +290,33 @@ export type TranslateEnumKeys<
  * @returns {string} The universe domain.
  */
 function getUniverseDomain(options: SpannerOptions): string {
-  const explicitOption = options?.universeDomain ?? options?.universe_domain;
-  const configured =
-    explicitOption !== undefined && explicitOption !== null
-      ? normalizeUniverseDomain(explicitOption)
-      : typeof process === 'object'
-        ? process.env?.GOOGLE_CLOUD_UNIVERSE_DOMAIN?.trim() || undefined
-        : undefined;
-
-  if (configured !== undefined) {
-    if (options) {
-      options.universeDomain = configured;
-      if (options.universe_domain !== undefined) {
-        options.universe_domain = configured;
-      }
-    }
-    return configured;
+  const universeDomainEnvVar =
+    typeof process === 'object' && typeof process.env === 'object'
+      ? process.env['GOOGLE_CLOUD_UNIVERSE_DOMAIN']
+      : undefined;
+  const rawUniverseDomain =
+    options?.universeDomain ??
+    options?.universe_domain ??
+    universeDomainEnvVar ??
+    'googleapis.com';
+  const universeDomain =
+    typeof rawUniverseDomain === 'string'
+      ? rawUniverseDomain.trim()
+      : rawUniverseDomain;
+  // Sync the trimmed universe domain onto options whenever configured explicitly
+  // (via universeDomain, universe_domain, or GOOGLE_CLOUD_UNIVERSE_DOMAIN) so
+  // Spanner, GAX clients, and GoogleAuth observe the same normalized value.
+  if (
+    options?.universeDomain !== undefined ||
+    options?.universe_domain !== undefined ||
+    universeDomainEnvVar
+  ) {
+    options.universeDomain = universeDomain;
   }
-  return 'googleapis.com';
+  if (options?.universe_domain !== undefined) {
+    options.universe_domain = universeDomain;
+  }
+  return universeDomain;
 }
 
 /**
@@ -557,8 +502,8 @@ class Spanner extends GrpcService {
         ? options.universeDomain.trim()
         : options?.universeDomain;
     if (
-      trimmedSnakeUniverse !== undefined &&
-      trimmedCamelUniverse !== undefined &&
+      trimmedSnakeUniverse &&
+      trimmedCamelUniverse &&
       trimmedSnakeUniverse !== trimmedCamelUniverse
     ) {
       throw new Error(
@@ -1785,9 +1730,10 @@ class Spanner extends GrpcService {
       process.env.SPANNER_DISABLE_BUILTIN_METRICS === 'true' ||
       !!disableBuiltInMetrics;
     const spannerOptions = this.options as SpannerOptions;
-    const hasCustomEndpoint = isCustomSpannerEndpoint(
-      spannerOptions,
-      this._universeDomain,
+    const hasCustomEndpoint = Boolean(
+      spannerOptions.apiEndpoint ||
+      spannerOptions.servicePath ||
+      spannerOptions.port,
     );
     const monitoringHost =
       process.env.SPANNER_MONITORING_HOST?.trim() || undefined;
@@ -1878,39 +1824,32 @@ class Spanner extends GrpcService {
   }
 
   /**
-   * Returns a `GoogleAuth` instance safe to pass to `MetricServiceClient`
-   * without clobbering `defaultServicePath` / `defaultScopes` on a shared
-   * caller `GoogleAuth` or unscoped `JWT`.
+   * Returns a dedicated `GoogleAuth` instance for `CloudMonitoringMetricsExporter`:
+   * - Scoped strictly to `METRICS_SCOPES` (`monitoring.write`) instead of
+   *   inheriting Spanner scopes from `this.options.scopes`.
+   * - Clones a caller-provided `options.authClient` `JWT` with its own
+   *   `scopes` (`createScoped(jwt.scopes)`) so `google-auth-library >= 11.3.2`
+   *   cannot latch `defaultServicePath` on the caller's instance while keeping
+   *   unscoped JWTs in local self-signed mode (zero OAuth2 token exchanges).
+   * - Leaves `universeDomain` untouched unless explicitly configured so TPC
+   *   credential universe-domain mismatch validation remains active.
    *
-   * @returns A safe `GoogleAuth` instance for `CloudMonitoringMetricsExporter`.
+   * @returns A `GoogleAuth` instance suitable for built-in metrics export.
    */
   private _createMetricsAuth(): GoogleAuth {
     const opts = this.options as SpannerOptions;
-    if (opts.auth instanceof GoogleAuth) {
-      // Dedicated GoogleAuth for MetricServiceClient so it cannot mutate
-      // defaultServicePath/defaultScopes on the caller's shared instance.
-      const rest = {...opts};
-      delete rest.auth;
-      return new GoogleAuth({
-        ...rest,
-        universeDomain: this._universeDomain,
-        scopes: METRICS_DEFAULT_SCOPES,
-      });
-    }
-    if (
-      isJwtLike(opts.authClient) &&
-      !hasExplicitScopes(opts.authClient.scopes)
-    ) {
-      return new GoogleAuth({
-        ...opts,
-        universeDomain: this._universeDomain,
-        scopes: METRICS_DEFAULT_SCOPES,
-        authClient: opts.authClient.createScoped(
-          METRICS_DEFAULT_SCOPES,
-        ) as GoogleAuthOptions['authClient'],
-      });
-    }
-    return this.auth;
+    const jwtClient = isJwtLike(opts.authClient) ? opts.authClient : undefined;
+    return new GoogleAuth({
+      ...opts,
+      scopes: METRICS_SCOPES,
+      ...(jwtClient
+        ? {
+            authClient: jwtClient.createScoped(
+              jwtClient.scopes,
+            ) as GoogleAuthOptions['authClient'],
+          }
+        : {}),
+    });
   }
 
   /**
@@ -1941,20 +1880,14 @@ class Spanner extends GrpcService {
 
       if (!factory.hasMetricReaders()) {
         const metricsAuth = this._createMetricsAuth();
-        const exporterOptions =
-          metricsAuth === config.exporterOptions.auth
-            ? config.exporterOptions
-            : {...config.exporterOptions, auth: metricsAuth};
-        const resolvedConfig =
-          metricsAuth === config.resolvedConfig.clientOptions.auth
-            ? config.resolvedConfig
-            : {
-                ...config.resolvedConfig,
-                clientOptions: {
-                  ...config.resolvedConfig.clientOptions,
-                  auth: metricsAuth,
-                },
-              };
+        const exporterOptions = {...config.exporterOptions, auth: metricsAuth};
+        const resolvedConfig = {
+          ...config.resolvedConfig,
+          clientOptions: {
+            ...config.resolvedConfig.clientOptions,
+            auth: metricsAuth,
+          },
+        };
         context.with(ROOT_CONTEXT, () => {
           const periodicReader = new PeriodicExportingMetricReader({
             exporter: new CloudMonitoringMetricsExporter(
