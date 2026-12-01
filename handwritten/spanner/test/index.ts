@@ -1196,6 +1196,128 @@ describe('Spanner', () => {
       );
     });
 
+    it('should accept structural GoogleAuth on options.auth and derive isolated metrics auth from its credential source', async () => {
+      // Non-auth object falls back to new GoogleAuth(this.options).
+      await MetricsTracerFactory.resetInstance();
+      recordedExporterCalls = [];
+      const badAuth = {notAnAuth: true};
+      const fallbackSpanner = new Spanner(
+        asAny({projectId: 'bad-auth', auth: badAuth}),
+      );
+      assert.notStrictEqual(fallbackSpanner.auth, badAuth);
+
+      // Structural GoogleAuth-like with jsonContent and clientOptions.
+      await MetricsTracerFactory.resetInstance();
+      recordedExporterCalls = [];
+      const jsonCreds = {client_email: 'sa@p.iam', private_key: 'k'};
+      const structuralJsonAuth = {
+        getClient: async () => ({}),
+        getProjectId: (cb?: (err: Error | null, id?: string) => void) =>
+          cb ? cb(null, 'struct-json') : Promise.resolve('struct-json'),
+        jsonContent: jsonCreds,
+        clientOptions: {quotaProjectId: 'qp-1'},
+      };
+      const jsonSpanner = new Spanner(
+        asAny({
+          projectId: 'struct-json',
+          auth: structuralJsonAuth,
+          keyFilename: '/ignored.json',
+        }),
+      );
+      assert.strictEqual(jsonSpanner.auth, structuralJsonAuth);
+      const jsonMetricsOpts = getFake(recordedExporterCalls[0].options.auth)
+        .calledWith_[0];
+      assert.strictEqual(jsonMetricsOpts.auth, undefined);
+      assert.strictEqual(jsonMetricsOpts.credentials, jsonCreds);
+      assert.strictEqual(jsonMetricsOpts.keyFilename, undefined);
+      assert.deepStrictEqual(jsonMetricsOpts.clientOptions, {
+        quotaProjectId: 'qp-1',
+      });
+      assert.deepStrictEqual(jsonMetricsOpts.scopes, [
+        'https://www.googleapis.com/auth/monitoring.write',
+      ]);
+
+      // Structural GoogleAuth-like with keyFilename.
+      await MetricsTracerFactory.resetInstance();
+      recordedExporterCalls = [];
+      const structuralKeyFileAuth = {
+        getClient: async () => ({}),
+        getProjectId: () => Promise.resolve('struct-kf'),
+        keyFilename: '/tmp/from-auth.json',
+      };
+      new Spanner(
+        asAny({
+          projectId: 'struct-kf',
+          auth: structuralKeyFileAuth,
+          credentials: jsonCreds,
+        }),
+      );
+      const kfMetricsOpts = getFake(recordedExporterCalls[0].options.auth)
+        .calledWith_[0];
+      assert.strictEqual(kfMetricsOpts.keyFilename, '/tmp/from-auth.json');
+      assert.strictEqual(kfMetricsOpts.credentials, undefined);
+
+      // Structural GoogleAuth-like with non-JWT cachedCredential.
+      await MetricsTracerFactory.resetInstance();
+      recordedExporterCalls = [];
+      const oauthClient = new OAuth2Client();
+      const structuralOAuth = {
+        getClient: async () => oauthClient,
+        getProjectId: () => Promise.resolve('struct-oauth'),
+        cachedCredential: oauthClient,
+      };
+      new Spanner(asAny({projectId: 'struct-oauth', auth: structuralOAuth}));
+      const oauthMetricsOpts = getFake(recordedExporterCalls[0].options.auth)
+        .calledWith_[0];
+      assert.strictEqual(oauthMetricsOpts.authClient, oauthClient);
+
+      // Structural GoogleAuth-like with no explicit credential source (ADC).
+      await MetricsTracerFactory.resetInstance();
+      recordedExporterCalls = [];
+      const structuralAdcAuth = {
+        getClient: async () => ({}),
+        getProjectId: () => Promise.resolve('struct-adc'),
+        clientOptions: {},
+      };
+      new Spanner(asAny({projectId: 'struct-adc', auth: structuralAdcAuth}));
+      const adcMetricsOpts = getFake(recordedExporterCalls[0].options.auth)
+        .calledWith_[0];
+      assert.strictEqual(adcMetricsOpts.auth, undefined);
+      assert.strictEqual(adcMetricsOpts.credentials, undefined);
+      assert.strictEqual(adcMetricsOpts.keyFilename, undefined);
+      assert.strictEqual(adcMetricsOpts.authClient, undefined);
+      assert.strictEqual(adcMetricsOpts.clientOptions, undefined);
+    });
+
+    it('should not mix top-level Spanner credential options into metrics auth derived from an ADC-only caller GoogleAuth', () => {
+      const callerAuth = Object.create(fakeGoogleAuth.prototype);
+      callerAuth.getProjectId = cb => cb && cb(null, 'caller-project');
+      const topLevelJwt = new JWT({
+        email: 'other@proj.iam.gserviceaccount.com',
+        key: 'fake-key',
+      });
+      new Spanner(
+        asAny({
+          projectId: 'caller-project',
+          auth: callerAuth,
+          keyFilename: '/tmp/spanner-level-option.json',
+          authClient: topLevelJwt,
+          apiKey: 'top-level-key',
+        }),
+      );
+      assert.strictEqual(recordedExporterCalls.length, 1);
+      const metricsOpts = getFake(recordedExporterCalls[0].options.auth)
+        .calledWith_[0];
+      assert.strictEqual(metricsOpts.auth, undefined);
+      assert.strictEqual(metricsOpts.keyFilename, undefined);
+      assert.strictEqual(metricsOpts.credentials, undefined);
+      assert.strictEqual(metricsOpts.authClient, undefined);
+      assert.strictEqual(metricsOpts.apiKey, undefined);
+      assert.deepStrictEqual(metricsOpts.scopes, [
+        'https://www.googleapis.com/auth/monitoring.write',
+      ]);
+    });
+
     it('should trim universeDomain consistently on Spanner and exporter options', () => {
       const client = new Spanner({
         projectId: 'tpc-project',

@@ -472,6 +472,180 @@ describe('CustomExporter', () => {
     });
   });
 
+  it('should derive isolated monitoring.write-scoped metrics auth from caller GoogleAuth across jsonContent, keyFilename, authClient, and clientOptions', async () => {
+    await withMetricsEnv(async () => {
+      const {privateKey} = crypto.generateKeyPairSync('rsa', {
+        modulusLength: 2048,
+      });
+      const pem = privateKey.export({type: 'pkcs8', format: 'pem'}) as string;
+      const saCredentials = {
+        type: 'service_account',
+        client_email: 'sa@proj.iam.gserviceaccount.com',
+        private_key: pem,
+      };
+
+      // 1. Caller GoogleAuth with jsonContent + clientOptions (even when cachedCredential is already populated with Spanner scopes).
+      await MetricsTracerFactory.resetInstance();
+      let metricsClient: any;
+      try {
+        const callerAuth = new GoogleAuth({
+          credentials: saCredentials,
+          scopes: ['https://www.googleapis.com/auth/spanner.data'],
+          clientOptions: {quotaProjectId: 'caller-quota-proj'},
+        });
+        await callerAuth.getClient();
+        const spanner = new Spanner({
+          projectId: PROJECT_ID,
+          auth: callerAuth,
+        });
+        assert.strictEqual(spanner.auth, callerAuth);
+        const factory = MetricsTracerFactory.getInstance(
+          PROJECT_ID,
+          'googleapis.com',
+        );
+        assert.ok(factory);
+        metricsClient = (factory as any)._metricReaders[0]._exporter._client;
+        assert.notStrictEqual(metricsClient.auth, callerAuth);
+        assert.strictEqual(
+          metricsClient.auth.clientOptions?.quotaProjectId,
+          'caller-quota-proj',
+        );
+        const metricsAuthClient = (await metricsClient.auth.getClient()) as JWT;
+        assert.ok(metricsAuthClient instanceof JWT);
+        assert.strictEqual(
+          metricsAuthClient.email,
+          'sa@proj.iam.gserviceaccount.com',
+        );
+        assert.deepStrictEqual(metricsAuthClient.scopes, [
+          'https://www.googleapis.com/auth/monitoring.write',
+        ]);
+        let tokenExchangeCalls = 0;
+        metricsAuthClient.transporter.request = async () => {
+          tokenExchangeCalls++;
+          throw new Error('Unexpected OAuth2 token exchange');
+        };
+        const headers = await metricsAuthClient.getRequestHeaders(
+          'https://monitoring.googleapis.com/google.monitoring.v3.MetricService',
+        );
+        const authHeader = headers.get('authorization');
+        assert.ok(authHeader?.startsWith('Bearer '));
+        assert.strictEqual(tokenExchangeCalls, 0);
+        const payload = JSON.parse(
+          Buffer.from(
+            authHeader!.slice('Bearer '.length).split('.')[1],
+            'base64url',
+          ).toString('utf8'),
+        );
+        assert.strictEqual(
+          payload.scope,
+          'https://www.googleapis.com/auth/monitoring.write',
+        );
+        assert.notStrictEqual(
+          callerAuth.defaultServicePath,
+          'monitoring.googleapis.com',
+        );
+      } finally {
+        await metricsClient?.close().catch(() => {});
+        metricsClient = undefined;
+      }
+
+      // 2. Caller GoogleAuth wrapping an unscoped JWT authClient.
+      await MetricsTracerFactory.resetInstance();
+      try {
+        const callerJwt = new JWT({
+          email: 'sa@proj.iam.gserviceaccount.com',
+          key: pem,
+        });
+        const callerAuth = new GoogleAuth({authClient: callerJwt});
+        const spanner = new Spanner({
+          projectId: PROJECT_ID,
+          auth: callerAuth,
+        });
+        assert.strictEqual(spanner.auth, callerAuth);
+        const factory = MetricsTracerFactory.getInstance(
+          PROJECT_ID,
+          'googleapis.com',
+        );
+        assert.ok(factory);
+        metricsClient = (factory as any)._metricReaders[0]._exporter._client;
+        assert.notStrictEqual(metricsClient.auth, callerAuth);
+        const resolvedClient = (await metricsClient.auth.getClient()) as JWT;
+        assert.ok(resolvedClient instanceof JWT);
+        assert.notStrictEqual(resolvedClient, callerJwt);
+        assert.strictEqual(
+          resolvedClient.email,
+          'sa@proj.iam.gserviceaccount.com',
+        );
+        assert.strictEqual(resolvedClient.scopes, undefined);
+        assert.strictEqual(callerJwt.defaultServicePath, undefined);
+      } finally {
+        await metricsClient?.close().catch(() => {});
+        metricsClient = undefined;
+      }
+
+      // 3. Caller GoogleAuth configured with keyFilename.
+      await MetricsTracerFactory.resetInstance();
+      try {
+        const callerAuth = new GoogleAuth({
+          keyFilename: '/tmp/caller-sa.json',
+        });
+        new Spanner({projectId: PROJECT_ID, auth: callerAuth});
+        const factory = MetricsTracerFactory.getInstance(
+          PROJECT_ID,
+          'googleapis.com',
+        );
+        assert.ok(factory);
+        metricsClient = (factory as any)._metricReaders[0]._exporter._client;
+        assert.notStrictEqual(metricsClient.auth, callerAuth);
+        assert.strictEqual(
+          metricsClient.auth.keyFilename,
+          '/tmp/caller-sa.json',
+        );
+        assert.deepStrictEqual(metricsClient.auth.scopes, [
+          'https://www.googleapis.com/auth/monitoring.write',
+        ]);
+      } finally {
+        await metricsClient?.close().catch(() => {});
+        metricsClient = undefined;
+      }
+
+      // 4. Structural GoogleAuth-like object (not instanceof GoogleAuth).
+      await MetricsTracerFactory.resetInstance();
+      try {
+        const callerJwt = new JWT({
+          email: 'sa@proj.iam.gserviceaccount.com',
+          key: pem,
+        });
+        const structuralAuth = {
+          getClient: async () => callerJwt,
+          getProjectId: () => Promise.resolve(PROJECT_ID),
+          cachedCredential: callerJwt,
+        };
+        const spanner = new Spanner({
+          projectId: PROJECT_ID,
+          auth: structuralAuth as unknown as GoogleAuth,
+        });
+        assert.strictEqual(spanner.auth, structuralAuth);
+        const factory = MetricsTracerFactory.getInstance(
+          PROJECT_ID,
+          'googleapis.com',
+        );
+        assert.ok(factory);
+        metricsClient = (factory as any)._metricReaders[0]._exporter._client;
+        assert.notStrictEqual(metricsClient.auth, structuralAuth);
+        const resolvedClient = (await metricsClient.auth.getClient()) as JWT;
+        assert.ok(resolvedClient instanceof JWT);
+        assert.notStrictEqual(resolvedClient, callerJwt);
+        assert.strictEqual(
+          resolvedClient.email,
+          'sa@proj.iam.gserviceaccount.com',
+        );
+      } finally {
+        await metricsClient?.close().catch(() => {});
+      }
+    });
+  });
+
   it('should reject TPC credentials when universeDomain is omitted and forward explicit universeDomain', async () => {
     await withMetricsEnv(async () => {
       const tpcJwt = new JWT({

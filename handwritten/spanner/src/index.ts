@@ -272,6 +272,31 @@ function isJwtLike(client: unknown): client is JwtLikeClient {
   );
 }
 
+interface GoogleAuthCredentialSource {
+  jsonContent?: GoogleAuthOptions['credentials'] | null;
+  keyFilename?: string | null;
+  cachedCredential?: unknown;
+  clientOptions?: GoogleAuthOptions['clientOptions'];
+}
+
+/**
+ * Structural check for a `google-auth-library` `GoogleAuth` instance, avoiding
+ * `instanceof` fragility across duplicate installs or realms.
+ *
+ * @param value Candidate auth object.
+ */
+function isGoogleAuthLike(value: unknown): value is GoogleAuth {
+  if (value instanceof GoogleAuth) {
+    return true;
+  }
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    typeof (value as {getClient?: unknown}).getClient === 'function' &&
+    typeof (value as {getProjectId?: unknown}).getProjectId === 'function'
+  );
+}
+
 /**
  * Retrieves the universe domain.
  *
@@ -545,10 +570,9 @@ class Spanner extends GrpcService {
 
     this._isInSecureCredentials = options.sslCreds?._isSecure() === false;
     this.options = options;
-    this.auth =
-      options.auth instanceof GoogleAuth
-        ? options.auth
-        : new GoogleAuth(this.options);
+    this.auth = isGoogleAuthLike(options.auth)
+      ? options.auth
+      : new GoogleAuth(this.options);
     this.clients_ = new Map();
     this.instances_ = new Map();
     this.instanceConfigs_ = new Map();
@@ -1827,6 +1851,10 @@ class Spanner extends GrpcService {
    * Returns a dedicated `GoogleAuth` instance for `CloudMonitoringMetricsExporter`:
    * - Scoped strictly to `METRICS_SCOPES` (`monitoring.write`) instead of
    *   inheriting Spanner scopes from `this.options.scopes`.
+   * - When `options.auth` is a `GoogleAuth` instance, derives a fresh `GoogleAuth`
+   *   from its credential source (`jsonContent`, `keyFilename`, cloned `JWT`
+   *   `cachedCredential`, and `clientOptions`) without sharing or mutating the
+   *   caller's `GoogleAuth` instance.
    * - Clones a caller-provided `options.authClient` `JWT` with its own
    *   `scopes` (`createScoped(jwt.scopes)`) so `google-auth-library >= 11.3.2`
    *   cannot latch `defaultServicePath` on the caller's instance while keeping
@@ -1838,18 +1866,48 @@ class Spanner extends GrpcService {
    */
   private _createMetricsAuth(): GoogleAuth {
     const opts = this.options as SpannerOptions;
-    const jwtClient = isJwtLike(opts.authClient) ? opts.authClient : undefined;
-    return new GoogleAuth({
-      ...opts,
-      scopes: METRICS_SCOPES,
-      ...(jwtClient
-        ? {
-            authClient: jwtClient.createScoped(
-              jwtClient.scopes,
-            ) as GoogleAuthOptions['authClient'],
-          }
-        : {}),
-    });
+    const metricsOpts: SpannerOptions = {...opts, scopes: METRICS_SCOPES};
+    delete metricsOpts.auth;
+
+    const callerAuth = isGoogleAuthLike(opts.auth)
+      ? (opts.auth as unknown as GoogleAuthCredentialSource)
+      : undefined;
+    if (callerAuth) {
+      // Strip top-level credential fields up front so an ADC-only callerAuth
+      // never falls back to competing SpannerOptions credentials or an uncloned
+      // top-level authClient.
+      delete metricsOpts.credentials;
+      delete metricsOpts.keyFilename;
+      delete metricsOpts.keyFile;
+      delete metricsOpts.authClient;
+      delete (metricsOpts as Record<string, unknown>).apiKey;
+
+      if (
+        callerAuth.clientOptions &&
+        Object.keys(callerAuth.clientOptions).length > 0
+      ) {
+        metricsOpts.clientOptions = {
+          ...callerAuth.clientOptions,
+          ...metricsOpts.clientOptions,
+        };
+      }
+      if (callerAuth.jsonContent) {
+        metricsOpts.credentials = callerAuth.jsonContent;
+      } else if (callerAuth.keyFilename) {
+        metricsOpts.keyFilename = callerAuth.keyFilename;
+      } else if (callerAuth.cachedCredential) {
+        const cached = callerAuth.cachedCredential;
+        metricsOpts.authClient = (
+          isJwtLike(cached) ? cached.createScoped(cached.scopes) : cached
+        ) as GoogleAuthOptions['authClient'];
+      }
+    } else if (isJwtLike(opts.authClient)) {
+      metricsOpts.authClient = opts.authClient.createScoped(
+        opts.authClient.scopes,
+      ) as GoogleAuthOptions['authClient'];
+    }
+
+    return new GoogleAuth(metricsOpts);
   }
 
   /**
