@@ -4,6 +4,14 @@
 
 [1]: https://www.npmjs.com/package/@google-cloud/storage?activeTab=versions
 
+## [9.0.1](https://github.com/googleapis/google-cloud-node/compare/storage-v9.0.0...storage-v9.0.1) (2026-12-02)
+
+
+### Bug Fixes
+
+* **storage:** Check credentials against the configured universe domain ([#9961](https://github.com/googleapis/google-cloud-node/issues/9961)) ([f0ea01d](https://github.com/googleapis/google-cloud-node/commit/f0ea01dd3c53730e36e9ae779b5fed757945198e))
+* **storage:** Omit internal upload helper from emitted declarations ([#10011](https://github.com/googleapis/google-cloud-node/issues/10011)) ([63f3165](https://github.com/googleapis/google-cloud-node/commit/63f316505200a3b4a93dee7c8e70fc93fd68a011))
+
 ## [9.0.0](https://github.com/googleapis/google-cloud-node/compare/storage-v8.4.0...storage-v9.0.0) (2026-11-03)
 
 
