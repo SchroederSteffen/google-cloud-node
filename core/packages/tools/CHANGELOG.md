@@ -1,6 +1,18 @@
 # Changelog
 
 
+## [2.3.0](https://github.com/googleapis/google-cloud-node/compare/gapic-tools-v2.2.2...gapic-tools-v2.3.0) (2026-12-02)
+
+
+### Features
+
+* Update API sources and regenerate ([#9817](https://github.com/googleapis/google-cloud-node/issues/9817)) ([46517fb](https://github.com/googleapis/google-cloud-node/commit/46517fb49d3e3ae1b35af21adf352a277a5e45ea))
+
+
+### Bug Fixes
+
+* **tools:** Surface async errors in minifyProtoJson CLI ([#9913](https://github.com/googleapis/google-cloud-node/issues/9913)) ([5962dec](https://github.com/googleapis/google-cloud-node/commit/5962dec0b8e1b085da12aa0b340df78a5d4e170b))
+
 ## [2.2.2](https://github.com/googleapis/google-cloud-node/compare/gapic-tools-v2.2.1...gapic-tools-v2.2.2) (2026-11-02)
 
 

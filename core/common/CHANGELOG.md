@@ -5,6 +5,13 @@
 
 [1]: https://www.npmjs.com/package/@google-cloud/common?activeTab=versions
 
+## [8.3.0](https://github.com/googleapis/google-cloud-node/compare/common-v8.2.2...common-v8.3.0) (2026-12-02)
+
+
+### Features
+
+* Update API sources and regenerate ([#9817](https://github.com/googleapis/google-cloud-node/issues/9817)) ([46517fb](https://github.com/googleapis/google-cloud-node/commit/46517fb49d3e3ae1b35af21adf352a277a5e45ea))
+
 ## [8.2.2](https://github.com/googleapis/google-cloud-node/compare/common-v8.2.1...common-v8.2.2) (2026-10-23)
 
 
